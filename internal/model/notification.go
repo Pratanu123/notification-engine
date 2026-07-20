@@ -15,6 +15,7 @@ const (
 	StatusDelivered          = "delivered"
 	StatusFailed             = "failed"
 	StatusPartiallyDelivered = "partially_delivered"
+	StatusRetrying           = "retrying"
 )
 
 // NotifyRequest is the body for POST /notify.
@@ -43,25 +44,29 @@ type Attempt struct {
 	Success   bool      `json:"success"`
 	Error     string    `json:"error,omitempty"`
 	LatencyMs int64     `json:"latency_ms"`
+	Skipped   bool      `json:"skipped,omitempty"`
 	At        time.Time `json:"at"`
 }
 
 type ChannelResult struct {
-	Status   string    `json:"status"`
-	Vendor   string    `json:"vendor,omitempty"`
-	Attempts []Attempt `json:"attempts"`
+	Status       string    `json:"status"`
+	Vendor       string    `json:"vendor,omitempty"`
+	Attempts     []Attempt `json:"attempts"`
+	RetryCount   int       `json:"retry_count"`
+	InRetryQueue bool      `json:"in_retry_queue"`
+	InDLQ        bool      `json:"in_dlq"`
 }
 
 type Notification struct {
-	ID                 string                   `json:"id"`
-	OverallStatus      string                   `json:"overall_status"`
-	To                 string                   `json:"to"`
-	Message            string                   `json:"message"`
-	Mode               string                   `json:"mode"`
-	RequestedChannels  []string                 `json:"requested_channels"`
-	Channels           map[string]ChannelResult `json:"channels"`
-	CreatedAt          time.Time                `json:"created_at"`
-	UpdatedAt          time.Time                `json:"updated_at"`
+	ID                string                   `json:"id"`
+	OverallStatus     string                   `json:"overall_status"`
+	To                string                   `json:"to"`
+	Message           string                   `json:"message"`
+	Mode              string                   `json:"mode"`
+	RequestedChannels []string                 `json:"requested_channels"`
+	Channels          map[string]ChannelResult `json:"channels"`
+	CreatedAt         time.Time                `json:"created_at"`
+	UpdatedAt         time.Time                `json:"updated_at"`
 }
 
 type NotifyResponse struct {
@@ -78,4 +83,17 @@ type GetNotifyResponse struct {
 	Channels      map[string]ChannelResult `json:"channels"`
 	CreatedAt     time.Time                `json:"created_at,omitempty"`
 	UpdatedAt     time.Time                `json:"updated_at,omitempty"`
+}
+
+type DLQEntry struct {
+	ID             string    `json:"id"`
+	NotificationID string    `json:"notification_id"`
+	Channel        string    `json:"channel"`
+	Recipient      string    `json:"recipient"`
+	Message        string    `json:"message"`
+	Mode           string    `json:"mode"`
+	Attempts       []Attempt `json:"attempts"`
+	FailureReason  string    `json:"failure_reason"`
+	Replayed       bool      `json:"replayed"`
+	CreatedAt      time.Time `json:"created_at"`
 }

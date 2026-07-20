@@ -23,7 +23,7 @@ func TestMultiChannelIndependentAndPartial(t *testing.T) {
 		EmailVendorB:    config.VendorConfig{FailureRate: 0, LatencyMinMs: 20, LatencyMaxMs: 40},
 	}
 
-	engine := dispatch.NewEngine(registry.New(cfg))
+	engine := dispatch.NewEngine(registry.New(cfg), nil)
 	start := time.Now()
 	results, overall := engine.Dispatch(
 		context.Background(),
@@ -64,7 +64,7 @@ func TestChannelFailureDoesNotCancelSiblings(t *testing.T) {
 		EmailVendorB:    config.VendorConfig{FailureRate: 0, LatencyMinMs: 80, LatencyMaxMs: 100},
 	}
 
-	engine := dispatch.NewEngine(registry.New(cfg))
+	engine := dispatch.NewEngine(registry.New(cfg), nil)
 	results, overall := engine.Dispatch(
 		context.Background(),
 		[]string{model.ChannelSMS, model.ChannelWhatsApp, model.ChannelEmail},
@@ -95,7 +95,7 @@ func TestFanoutFirstSuccess(t *testing.T) {
 	cfg.EmailVendorA = cfg.SMSVendorA
 	cfg.EmailVendorB = cfg.SMSVendorB
 
-	engine := dispatch.NewEngine(registry.New(cfg))
+	engine := dispatch.NewEngine(registry.New(cfg), nil)
 	results, overall := engine.Dispatch(
 		context.Background(),
 		[]string{model.ChannelSMS},
@@ -145,7 +145,7 @@ func TestConcurrentChannelsOverlap(t *testing.T) {
 		"sms":      {fastFail},
 		"whatsapp": {slow},
 	})
-	engine := dispatch.NewEngine(reg)
+	engine := dispatch.NewEngine(reg, nil)
 	_, _ = engine.Dispatch(context.Background(), []string{"sms", "whatsapp"}, model.ModeSequential, "x", "y")
 
 	if atomic.LoadInt32(&maxConcurrent) < 2 {

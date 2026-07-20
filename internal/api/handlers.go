@@ -10,29 +10,44 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/Pratanu123/notification-engine/internal/dispatch"
+	"github.com/Pratanu123/notification-engine/internal/breaker"
 	"github.com/Pratanu123/notification-engine/internal/model"
+	"github.com/Pratanu123/notification-engine/internal/queue"
+	"github.com/Pratanu123/notification-engine/internal/service"
 	"github.com/Pratanu123/notification-engine/internal/store"
 	"github.com/Pratanu123/notification-engine/internal/vendors/registry"
 )
 
 type Handler struct {
 	store       *store.Store
-	engine      *dispatch.Engine
+	notifier    *service.Notifier
 	registry    *registry.Registry
+	breakers    *breaker.Registry
+	retries     *queue.RetryQueue
 	defaultMode string
 	logger      *slog.Logger
 }
 
-func NewHandler(st *store.Store, engine *dispatch.Engine, reg *registry.Registry, defaultMode string, logger *slog.Logger) *Handler {
+func NewHandler(
+	st *store.Store,
+	notifier *service.Notifier,
+	reg *registry.Registry,
+	breakers *breaker.Registry,
+	retries *queue.RetryQueue,
+	defaultMode string,
+	logger *slog.Logger,
+) *Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Handler{
 		store:       st,
-		engine:      engine,
+		notifier:    notifier,
 		registry:    reg,
+		breakers:    breakers,
+		retries:     retries,
 		defaultMode: defaultMode,
 		logger:      logger,
 	}
@@ -42,6 +57,10 @@ func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /notify", h.CreateNotify)
 	mux.HandleFunc("GET /notify/{id}", h.GetNotify)
+	mux.HandleFunc("GET /internal/breakers", h.ListBreakers)
+	mux.HandleFunc("GET /dlq", h.ListDLQ)
+	mux.HandleFunc("POST /dlq/{id}/replay", h.ReplayDLQ)
+	mux.Handle("GET /metrics", promhttp.Handler())
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -100,23 +119,12 @@ func (h *Handler) CreateNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Dispatch asynchronously so the API returns quickly; clients poll GET /notify/{id}.
-	go h.runDispatch(n.ID, channels, mode, req.To, req.Message)
+	go h.notifier.RunInitialDispatch(context.Background(), n.ID, channels, mode, req.To, req.Message)
 
 	writeJSON(w, http.StatusAccepted, model.NotifyResponse{
 		ID:            n.ID,
 		OverallStatus: model.StatusPending,
 	})
-}
-
-func (h *Handler) runDispatch(id string, channels []string, mode, to, message string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	results, overall := h.engine.Dispatch(ctx, channels, mode, to, message)
-	if err := h.store.SaveResults(ctx, id, overall, results); err != nil {
-		h.logger.Error("save results", "id", id, "err", err)
-	}
 }
 
 func (h *Handler) GetNotify(w http.ResponseWriter, r *http.Request) {
@@ -137,6 +145,17 @@ func (h *Handler) GetNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enrich in_retry_queue from live Redis when flagged, so GET stays accurate.
+	for ch, cr := range n.Channels {
+		if cr.InRetryQueue && h.retries != nil {
+			ok, err := h.retries.ContainsNotification(r.Context(), id, ch)
+			if err == nil && !ok {
+				cr.InRetryQueue = false
+				n.Channels[ch] = cr
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, model.GetNotifyResponse{
 		ID:            n.ID,
 		OverallStatus: n.OverallStatus,
@@ -146,6 +165,54 @@ func (h *Handler) GetNotify(w http.ResponseWriter, r *http.Request) {
 		Channels:      n.Channels,
 		CreatedAt:     n.CreatedAt,
 		UpdatedAt:     n.UpdatedAt,
+	})
+}
+
+func (h *Handler) ListBreakers(w http.ResponseWriter, r *http.Request) {
+	snaps := h.breakers.Snapshots()
+	// Ensure known vendors appear even before first call.
+	for _, ch := range h.registry.SupportedChannels() {
+		vs, _ := h.registry.VendorsFor(ch)
+		for _, v := range vs {
+			_ = h.breakers.Get(v.Name())
+		}
+	}
+	snaps = h.breakers.Snapshots()
+	writeJSON(w, http.StatusOK, map[string]any{"breakers": snaps})
+}
+
+func (h *Handler) ListDLQ(w http.ResponseWriter, r *http.Request) {
+	entries, err := h.store.ListDLQ(r.Context(), 100)
+	if err != nil {
+		h.logger.Error("list dlq", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list DLQ")
+		return
+	}
+	if entries == nil {
+		entries = []model.DLQEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (h *Handler) ReplayDLQ(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "missing id")
+		return
+	}
+	entry, err := h.notifier.ReplayDLQ(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "dlq entry not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("replay dlq", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to replay DLQ entry")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status": "requeued",
+		"entry":  entry,
 	})
 }
 

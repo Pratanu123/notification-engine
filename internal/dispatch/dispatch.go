@@ -2,9 +2,12 @@ package dispatch
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
+	"github.com/Pratanu123/notification-engine/internal/breaker"
+	"github.com/Pratanu123/notification-engine/internal/metrics"
 	"github.com/Pratanu123/notification-engine/internal/model"
 	"github.com/Pratanu123/notification-engine/internal/vendors"
 	"github.com/Pratanu123/notification-engine/internal/vendors/registry"
@@ -14,11 +17,12 @@ import (
 // with its own fan-out or sequential vendor logic; channel failures do not
 // cancel or block other channels.
 type Engine struct {
-	reg *registry.Registry
+	reg      *registry.Registry
+	breakers *breaker.Registry
 }
 
-func NewEngine(reg *registry.Registry) *Engine {
-	return &Engine{reg: reg}
+func NewEngine(reg *registry.Registry, breakers *breaker.Registry) *Engine {
+	return &Engine{reg: reg, breakers: breakers}
 }
 
 // Dispatch runs all requested channels concurrently and returns per-channel
@@ -33,9 +37,7 @@ func (e *Engine) Dispatch(ctx context.Context, channels []string, mode, to, mess
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Per-channel context is derived from the parent but is never
-			// cancelled by sibling channel outcomes.
-			result := e.dispatchChannel(ctx, ch, mode, to, message)
+			result := e.DispatchChannel(ctx, ch, mode, to, message)
 			mu.Lock()
 			results[ch] = result
 			mu.Unlock()
@@ -46,7 +48,8 @@ func (e *Engine) Dispatch(ctx context.Context, channels []string, mode, to, mess
 	return results, AggregateStatus(results)
 }
 
-func (e *Engine) dispatchChannel(ctx context.Context, channel, mode, to, message string) model.ChannelResult {
+// DispatchChannel runs vendor logic for a single channel (used by retries).
+func (e *Engine) DispatchChannel(ctx context.Context, channel, mode, to, message string) model.ChannelResult {
 	channelVendors, err := e.reg.VendorsFor(channel)
 	if err != nil {
 		return model.ChannelResult{
@@ -70,7 +73,6 @@ func (e *Engine) dispatchChannel(ctx context.Context, channel, mode, to, message
 	}
 }
 
-// sequential tries vendors one-by-one until one succeeds (failover).
 func (e *Engine) sequential(ctx context.Context, channelVendors []vendors.Vendor, msg vendors.Message) model.ChannelResult {
 	attempts := make([]model.Attempt, 0, len(channelVendors))
 
@@ -85,7 +87,7 @@ func (e *Engine) sequential(ctx context.Context, channelVendors []vendors.Vendor
 			break
 		}
 
-		attempt := trySend(ctx, v, msg)
+		attempt := e.trySend(ctx, v, msg)
 		attempts = append(attempts, attempt)
 		if attempt.Success {
 			return model.ChannelResult{
@@ -102,8 +104,6 @@ func (e *Engine) sequential(ctx context.Context, channelVendors []vendors.Vendor
 	}
 }
 
-// fanout races all vendors in parallel; the first success wins. Remaining
-// in-flight sends are cancelled for this channel only.
 func (e *Engine) fanout(ctx context.Context, channelVendors []vendors.Vendor, msg vendors.Message) model.ChannelResult {
 	type outcome struct {
 		attempt model.Attempt
@@ -121,7 +121,7 @@ func (e *Engine) fanout(ctx context.Context, channelVendors []vendors.Vendor, ms
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			attempt := trySend(ctx, v, msg)
+			attempt := e.trySend(ctx, v, msg)
 			ch <- outcome{attempt: attempt, name: v.Name()}
 		}()
 	}
@@ -138,7 +138,7 @@ func (e *Engine) fanout(ctx context.Context, channelVendors []vendors.Vendor, ms
 		attempts = append(attempts, out.attempt)
 		if out.attempt.Success && winner == "" {
 			winner = out.name
-			cancel() // stop remaining vendors for this channel
+			cancel()
 		}
 	}
 
@@ -156,23 +156,49 @@ func (e *Engine) fanout(ctx context.Context, channelVendors []vendors.Vendor, ms
 	}
 }
 
-func trySend(ctx context.Context, v vendors.Vendor, msg vendors.Message) model.Attempt {
+func (e *Engine) trySend(ctx context.Context, v vendors.Vendor, msg vendors.Message) model.Attempt {
+	name := v.Name()
+	at := time.Now().UTC()
+
+	if e.breakers != nil {
+		b := e.breakers.Get(name)
+		if !b.Allow() {
+			metrics.BreakerSkips.WithLabelValues(name).Inc()
+			return model.Attempt{
+				Vendor:  name,
+				Success: false,
+				Skipped: true,
+				Error:   fmt.Sprintf("circuit breaker open for %s", name),
+				At:      at,
+			}
+		}
+	}
+
 	start := time.Now()
 	err := v.Send(ctx, msg)
 	latency := time.Since(start).Milliseconds()
-	at := time.Now().UTC()
+	at = time.Now().UTC()
 
 	if err != nil {
+		if e.breakers != nil {
+			e.breakers.Get(name).RecordFailure()
+		}
+		metrics.DeliveryFailure.WithLabelValues(name).Inc()
 		return model.Attempt{
-			Vendor:    v.Name(),
+			Vendor:    name,
 			Success:   false,
 			Error:     err.Error(),
 			LatencyMs: latency,
 			At:        at,
 		}
 	}
+
+	if e.breakers != nil {
+		e.breakers.Get(name).RecordSuccess()
+	}
+	metrics.DeliverySuccess.WithLabelValues(name).Inc()
 	return model.Attempt{
-		Vendor:    v.Name(),
+		Vendor:    name,
 		Success:   true,
 		LatencyMs: latency,
 		At:        at,
@@ -187,13 +213,23 @@ func AggregateStatus(results map[string]model.ChannelResult) string {
 
 	delivered := 0
 	failed := 0
+	retrying := 0
 	for _, r := range results {
 		switch r.Status {
 		case model.StatusDelivered:
 			delivered++
+		case model.StatusRetrying:
+			retrying++
 		default:
 			failed++
 		}
+	}
+
+	if retrying > 0 {
+		if delivered > 0 {
+			return model.StatusPartiallyDelivered
+		}
+		return model.StatusProcessing
 	}
 
 	switch {
