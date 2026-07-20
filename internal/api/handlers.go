@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/Pratanu123/notification-engine/internal/breaker"
+	"github.com/Pratanu123/notification-engine/internal/metrics"
 	"github.com/Pratanu123/notification-engine/internal/model"
 	"github.com/Pratanu123/notification-engine/internal/store"
 	"github.com/Pratanu123/notification-engine/internal/vendors"
@@ -138,6 +139,11 @@ func (h *Handler) CreateNotify(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to check idempotency key")
 			return
 		}
+	}
+
+	priority := normalizePriority(req.Priority)
+	for _, ch := range channels {
+		metrics.NotifyRequests.WithLabelValues(ch, priority).Inc()
 	}
 
 	now := time.Now().UTC()
@@ -268,6 +274,15 @@ func normalizeChannels(in []string) []string {
 		out = append(out, c)
 	}
 	return out
+}
+
+func normalizePriority(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "critical", "high", "normal", "low":
+		return strings.ToLower(strings.TrimSpace(p))
+	default:
+		return "normal"
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

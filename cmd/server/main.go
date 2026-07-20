@@ -45,7 +45,7 @@ func main() {
 		FailureThreshold: cfg.BreakerFailureThreshold,
 		Cooldown:         cfg.BreakerCooldown,
 	}, func(name string, state breaker.State) {
-		metrics.BreakerState.WithLabelValues(name).Set(float64(state))
+		metrics.SetBreakerState(name, state)
 		logger.Info("breaker state change", "vendor", name, "state", state.String())
 	})
 
@@ -54,7 +54,7 @@ func main() {
 		vs, _ := reg.VendorsFor(ch)
 		for _, v := range vs {
 			b := breakers.Get(v.Name())
-			metrics.BreakerState.WithLabelValues(v.Name()).Set(float64(b.State()))
+			metrics.SetBreakerState(v.Name(), b.State())
 		}
 	}
 

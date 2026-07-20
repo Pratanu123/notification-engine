@@ -25,5 +25,71 @@ services:
       timeout: 3s
       retries: 5
 
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: postgres://notify:notify@postgres:5432/notification_engine?sslmode=disable
+      REDIS_ADDR: redis:6379
+      DISPATCH_MODE: sequential
+      BREAKER_FAILURE_THRESHOLD: ${BREAKER_FAILURE_THRESHOLD:-5}
+      BREAKER_COOLDOWN: ${BREAKER_COOLDOWN:-30s}
+      RETRY_WORKERS: ${RETRY_WORKERS:-5}
+      RETRY_MAX_ATTEMPTS: ${RETRY_MAX_ATTEMPTS:-5}
+      RETRY_BASE_DELAY: ${RETRY_BASE_DELAY:-1s}
+      RETRY_MAX_DELAY: ${RETRY_MAX_DELAY:-60s}
+      MOCK_SMS_VENDOR_A_FAILURE_RATE: ${MOCK_SMS_VENDOR_A_FAILURE_RATE:-0.15}
+      MOCK_SMS_VENDOR_B_FAILURE_RATE: ${MOCK_SMS_VENDOR_B_FAILURE_RATE:-0.05}
+      MOCK_WA_VENDOR_A_FAILURE_RATE: ${MOCK_WA_VENDOR_A_FAILURE_RATE:-0.20}
+      MOCK_WA_VENDOR_B_FAILURE_RATE: ${MOCK_WA_VENDOR_B_FAILURE_RATE:-0.08}
+      MOCK_EMAIL_VENDOR_A_FAILURE_RATE: ${MOCK_EMAIL_VENDOR_A_FAILURE_RATE:-0.10}
+      MOCK_EMAIL_VENDOR_B_FAILURE_RATE: ${MOCK_EMAIL_VENDOR_B_FAILURE_RATE:-0.03}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    depends_on:
+      app:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_DEFAULT_THEME: light
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/json/notification-engine.json
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafanadata:/var/lib/grafana
+    depends_on:
+      - prometheus
+
 volumes:
   pgdata:
+  promdata:
+  grafanadata:

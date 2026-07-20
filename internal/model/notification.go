@@ -26,6 +26,7 @@ type NotifyRequest struct {
 	To             string   `json:"to"`
 	Message        string   `json:"message"`
 	Mode           string   `json:"mode"` // sequential | fanout
+	Priority       string   `json:"priority,omitempty"` // critical | high | normal | low
 	IdempotencyKey string   `json:"idempotency_key,omitempty"`
 }
 

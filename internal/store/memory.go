@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Pratanu123/notification-engine/internal/metrics"
 	"github.com/Pratanu123/notification-engine/internal/model"
 )
 
@@ -106,6 +107,14 @@ func (s *MemoryStore) InsertDLQ(ctx context.Context, entry *model.DLQEntry) erro
 	}
 	cp := *entry
 	s.dlq[entry.ID] = &cp
+	metrics.DLQEntries.Inc()
+	var open int
+	for _, e := range s.dlq {
+		if !e.Replayed {
+			open++
+		}
+	}
+	metrics.DLQSize.Set(float64(open))
 	return nil
 }
 

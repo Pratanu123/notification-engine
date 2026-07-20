@@ -303,7 +303,7 @@ func (p *WorkerPool) loop(ctx context.Context, id int) {
 			if item == nil {
 				continue
 			}
-			metrics.RetryAttempts.Inc()
+			metrics.RetryAttempts.WithLabelValues(item.Channel).Inc()
 			// Detached context: shutdown waits for in-flight work without cancelling it.
 			workCtx, workCancel := context.WithTimeout(context.Background(), 60*time.Second)
 			err = p.handler(workCtx, *item)

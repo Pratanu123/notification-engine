@@ -324,6 +324,7 @@ func (s *Store) InsertDLQ(ctx context.Context, entry *model.DLQEntry) error {
 	if err != nil {
 		return fmt.Errorf("insert dlq: %w", err)
 	}
+	metrics.DLQEntries.Inc()
 	_ = s.refreshDLQMetric(ctx)
 	return nil
 }
@@ -380,7 +381,11 @@ func (s *Store) GetDLQ(ctx context.Context, id string) (*model.DLQEntry, error) 
 
 func (s *Store) MarkDLQReplayed(ctx context.Context, id string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE dlq_entries SET replayed = TRUE WHERE id = $1`, id)
-	return err
+	if err != nil {
+		return err
+	}
+	_ = s.refreshDLQMetric(ctx)
+	return nil
 }
 
 func (s *Store) refreshDLQMetric(ctx context.Context) error {

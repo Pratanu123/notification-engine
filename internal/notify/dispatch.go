@@ -65,6 +65,13 @@ func (e *Engine) Dispatch(ctx context.Context, channels []string, mode, to, mess
 
 // DispatchChannel runs vendor logic for a single channel (used by retries).
 func (e *Engine) DispatchChannel(ctx context.Context, channel, mode, to, message string) model.ChannelResult {
+	start := time.Now()
+	result := e.dispatchChannel(ctx, channel, mode, to, message)
+	metrics.NotifyDispatchDuration.WithLabelValues(channel).Observe(time.Since(start).Seconds())
+	return result
+}
+
+func (e *Engine) dispatchChannel(ctx context.Context, channel, mode, to, message string) model.ChannelResult {
 	channelVendors, err := e.lookup.VendorsFor(channel)
 	if err != nil {
 		return model.ChannelResult{
@@ -178,7 +185,6 @@ func (e *Engine) trySend(ctx context.Context, v vendors.Vendor, msg vendors.Mess
 	if e.breakers != nil {
 		b := e.breakers.Get(name)
 		if !b.Allow() {
-			metrics.BreakerSkips.WithLabelValues(name).Inc()
 			return model.Attempt{
 				Vendor:  name,
 				Success: false,
@@ -191,14 +197,16 @@ func (e *Engine) trySend(ctx context.Context, v vendors.Vendor, msg vendors.Mess
 
 	start := time.Now()
 	err := v.Send(ctx, msg)
-	latency := time.Since(start).Milliseconds()
+	elapsed := time.Since(start)
+	latency := elapsed.Milliseconds()
 	at = time.Now().UTC()
+	metrics.VendorCallDuration.WithLabelValues(name).Observe(elapsed.Seconds())
 
 	if err != nil {
 		if e.breakers != nil {
 			e.breakers.Get(name).RecordFailure()
 		}
-		metrics.DeliveryFailure.WithLabelValues(name).Inc()
+		metrics.VendorCalls.WithLabelValues(name, "failure").Inc()
 		return model.Attempt{
 			Vendor:    name,
 			Success:   false,
@@ -211,7 +219,7 @@ func (e *Engine) trySend(ctx context.Context, v vendors.Vendor, msg vendors.Mess
 	if e.breakers != nil {
 		e.breakers.Get(name).RecordSuccess()
 	}
-	metrics.DeliverySuccess.WithLabelValues(name).Inc()
+	metrics.VendorCalls.WithLabelValues(name, "success").Inc()
 	return model.Attempt{
 		Vendor:    name,
 		Success:   true,
