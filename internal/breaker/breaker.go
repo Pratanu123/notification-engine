@@ -1,6 +1,7 @@
 package breaker
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,46 @@ func (s State) String() string {
 	}
 }
 
+// ErrOpen is returned by Execute when the breaker rejects a call.
+var ErrOpen = errors.New("circuit breaker open")
+
+// Clock abstracts time for deterministic cooldown tests.
+type Clock interface {
+	Now() time.Time
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+
+// FakeClock is a manually advancing clock for tests.
+type FakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func NewFakeClock(t time.Time) *FakeClock {
+	return &FakeClock{t: t}
+}
+
+func (c *FakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *FakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func (c *FakeClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
 // Config controls trip threshold and cooldown.
 type Config struct {
 	FailureThreshold int           // consecutive failures before Open (default 5)
@@ -46,18 +87,26 @@ func (c Config) withDefaults() Config {
 
 // Breaker is a per-vendor circuit breaker using atomics (no mutex on hot path).
 type Breaker struct {
-	name      string
-	cfg       Config
-	state     atomic.Int32 // State
-	failures  atomic.Int32 // consecutive failures
-	openedAt  atomic.Int64 // unix nanos when moved to Open
-	halfOpen  atomic.Bool  // true while a Half-Open trial is in flight
-	onChange  func(name string, state State)
+	name     string
+	cfg      Config
+	clock    Clock
+	state    atomic.Int32 // State
+	failures atomic.Int32 // consecutive failures
+	openedAt atomic.Int64 // unix nanos when moved to Open
+	halfOpen atomic.Bool  // true while a Half-Open trial is in flight
+	onChange func(name string, state State)
 }
 
 func New(name string, cfg Config) *Breaker {
+	return NewWithClock(name, cfg, nil)
+}
+
+func NewWithClock(name string, cfg Config, clock Clock) *Breaker {
 	cfg = cfg.withDefaults()
-	b := &Breaker{name: name, cfg: cfg}
+	if clock == nil {
+		clock = realClock{}
+	}
+	b := &Breaker{name: name, cfg: cfg, clock: clock}
 	b.state.Store(int32(Closed))
 	return b
 }
@@ -80,7 +129,7 @@ func (b *Breaker) Allow() bool {
 		return true
 	case Open:
 		opened := time.Unix(0, b.openedAt.Load())
-		if time.Since(opened) < b.cfg.Cooldown {
+		if b.clock.Now().Sub(opened) < b.cfg.Cooldown {
 			return false
 		}
 		// Transition Open -> HalfOpen and admit a single trial.
@@ -97,6 +146,21 @@ func (b *Breaker) Allow() bool {
 	default:
 		return false
 	}
+}
+
+// Execute runs fn only when the breaker allows it.
+// Rejected calls return ErrOpen without invoking fn.
+func (b *Breaker) Execute(fn func() error) error {
+	if !b.Allow() {
+		return ErrOpen
+	}
+	err := fn()
+	if err != nil {
+		b.RecordFailure()
+		return err
+	}
+	b.RecordSuccess()
+	return nil
 }
 
 // RecordSuccess resets the breaker to Closed.
@@ -125,7 +189,7 @@ func (b *Breaker) RecordFailure() {
 }
 
 func (b *Breaker) tripOpen() {
-	b.openedAt.Store(time.Now().UnixNano())
+	b.openedAt.Store(b.clock.Now().UnixNano())
 	prev := State(b.state.Swap(int32(Open)))
 	if prev != Open {
 		b.notify(Open)
@@ -167,14 +231,23 @@ func (b *Breaker) Snapshot() Snapshot {
 // Registry holds one breaker per vendor name.
 type Registry struct {
 	cfg      Config
+	clock    Clock
 	mu       sync.RWMutex
 	breakers map[string]*Breaker
 	onChange func(name string, state State)
 }
 
 func NewRegistry(cfg Config, onChange func(name string, state State)) *Registry {
+	return NewRegistryWithClock(cfg, onChange, nil)
+}
+
+func NewRegistryWithClock(cfg Config, onChange func(name string, state State), clock Clock) *Registry {
+	if clock == nil {
+		clock = realClock{}
+	}
 	return &Registry{
 		cfg:      cfg.withDefaults(),
+		clock:    clock,
 		breakers: make(map[string]*Breaker),
 		onChange: onChange,
 	}
@@ -193,7 +266,7 @@ func (r *Registry) Get(vendor string) *Breaker {
 	if b, ok = r.breakers[vendor]; ok {
 		return b
 	}
-	b = New(vendor, r.cfg)
+	b = NewWithClock(vendor, r.cfg, r.clock)
 	b.onChange = r.onChange
 	r.breakers[vendor] = b
 	return b

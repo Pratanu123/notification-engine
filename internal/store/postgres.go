@@ -66,10 +66,15 @@ func (s *Store) Migrate(ctx context.Context, dir string) error {
 }
 
 func (s *Store) CreatePending(ctx context.Context, n *model.Notification) error {
+	var idem *string
+	if n.IdempotencyKey != "" {
+		k := n.IdempotencyKey
+		idem = &k
+	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO notifications (id, overall_status, recipient, message, mode, requested_channels, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, n.ID, n.OverallStatus, n.To, n.Message, n.Mode, n.RequestedChannels, n.CreatedAt, n.UpdatedAt)
+		INSERT INTO notifications (id, overall_status, recipient, message, mode, requested_channels, idempotency_key, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, n.ID, n.OverallStatus, n.To, n.Message, n.Mode, n.RequestedChannels, idem, n.CreatedAt, n.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("insert notification: %w", err)
 	}
@@ -223,17 +228,21 @@ func aggregateFromStatuses(results map[string]model.ChannelResult) string {
 func (s *Store) Get(ctx context.Context, id string) (*model.Notification, error) {
 	n := &model.Notification{Channels: map[string]model.ChannelResult{}}
 
+	var idem *string
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, overall_status, recipient, message, mode, requested_channels, created_at, updated_at
+		SELECT id, overall_status, recipient, message, mode, requested_channels, idempotency_key, created_at, updated_at
 		FROM notifications WHERE id = $1
 	`, id).Scan(
-		&n.ID, &n.OverallStatus, &n.To, &n.Message, &n.Mode, &n.RequestedChannels, &n.CreatedAt, &n.UpdatedAt,
+		&n.ID, &n.OverallStatus, &n.To, &n.Message, &n.Mode, &n.RequestedChannels, &idem, &n.CreatedAt, &n.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("select notification: %w", err)
+	}
+	if idem != nil {
+		n.IdempotencyKey = *idem
 	}
 
 	rows, err := s.pool.Query(ctx, `
@@ -279,6 +288,20 @@ func (s *Store) Get(ctx context.Context, id string) (*model.Notification, error)
 	}
 
 	return n, nil
+}
+
+func (s *Store) GetByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error) {
+	var id string
+	err := s.pool.QueryRow(ctx, `
+		SELECT id FROM notifications WHERE idempotency_key = $1
+	`, key).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, id)
 }
 
 func (s *Store) InsertDLQ(ctx context.Context, entry *model.DLQEntry) error {

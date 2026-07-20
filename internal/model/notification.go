@@ -21,11 +21,12 @@ const (
 // NotifyRequest is the body for POST /notify.
 // Prefer Channels (list). Channel (singular) is kept for backward compatibility.
 type NotifyRequest struct {
-	Channels []string `json:"channels"`
-	Channel  string   `json:"channel"`
-	To       string   `json:"to"`
-	Message  string   `json:"message"`
-	Mode     string   `json:"mode"` // sequential | fanout
+	Channels       []string `json:"channels"`
+	Channel        string   `json:"channel"`
+	To             string   `json:"to"`
+	Message        string   `json:"message"`
+	Mode           string   `json:"mode"` // sequential | fanout
+	IdempotencyKey string   `json:"idempotency_key,omitempty"`
 }
 
 // ResolvedChannels returns the channel list, falling back to singular channel.
@@ -63,6 +64,7 @@ type Notification struct {
 	To                string                   `json:"to"`
 	Message           string                   `json:"message"`
 	Mode              string                   `json:"mode"`
+	IdempotencyKey    string                   `json:"idempotency_key,omitempty"`
 	RequestedChannels []string                 `json:"requested_channels"`
 	Channels          map[string]ChannelResult `json:"channels"`
 	CreatedAt         time.Time                `json:"created_at"`

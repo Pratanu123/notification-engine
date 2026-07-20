@@ -14,28 +14,51 @@ import (
 
 	"github.com/Pratanu123/notification-engine/internal/breaker"
 	"github.com/Pratanu123/notification-engine/internal/model"
-	"github.com/Pratanu123/notification-engine/internal/queue"
-	"github.com/Pratanu123/notification-engine/internal/service"
 	"github.com/Pratanu123/notification-engine/internal/store"
-	"github.com/Pratanu123/notification-engine/internal/vendors/registry"
+	"github.com/Pratanu123/notification-engine/internal/vendors"
 )
 
+// NotificationStore is the persistence surface used by handlers (Postgres or memory).
+type NotificationStore interface {
+	CreatePending(ctx context.Context, n *model.Notification) error
+	Get(ctx context.Context, id string) (*model.Notification, error)
+	GetByIdempotencyKey(ctx context.Context, key string) (*model.Notification, error)
+	ListDLQ(ctx context.Context, limit int) ([]model.DLQEntry, error)
+}
+
+// NotifierService coordinates async dispatch and DLQ replay.
+type NotifierService interface {
+	RunInitialDispatch(ctx context.Context, id string, channels []string, mode, to, message string)
+	ReplayDLQ(ctx context.Context, dlqID string) (*model.DLQEntry, error)
+}
+
+// VendorRegistry validates channels and lists known vendors.
+type VendorRegistry interface {
+	VendorsFor(channel string) ([]vendors.Vendor, error)
+	SupportedChannels() []string
+}
+
+// RetryInspector reports whether a notification/channel is still queued.
+type RetryInspector interface {
+	ContainsNotification(ctx context.Context, notificationID, channel string) (bool, error)
+}
+
 type Handler struct {
-	store       *store.Store
-	notifier    *service.Notifier
-	registry    *registry.Registry
+	store       NotificationStore
+	notifier    NotifierService
+	registry    VendorRegistry
 	breakers    *breaker.Registry
-	retries     *queue.RetryQueue
+	retries     RetryInspector
 	defaultMode string
 	logger      *slog.Logger
 }
 
 func NewHandler(
-	st *store.Store,
-	notifier *service.Notifier,
-	reg *registry.Registry,
+	st NotificationStore,
+	notifier NotifierService,
+	reg VendorRegistry,
 	breakers *breaker.Registry,
-	retries *queue.RetryQueue,
+	retries RetryInspector,
 	defaultMode string,
 	logger *slog.Logger,
 ) *Handler {
@@ -100,6 +123,23 @@ func (h *Handler) CreateNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	idemKey := strings.TrimSpace(req.IdempotencyKey)
+	if idemKey != "" {
+		existing, err := h.store.GetByIdempotencyKey(r.Context(), idemKey)
+		if err == nil {
+			writeJSON(w, http.StatusOK, model.NotifyResponse{
+				ID:            existing.ID,
+				OverallStatus: existing.OverallStatus,
+			})
+			return
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			h.logger.Error("idempotency lookup", "err", err)
+			writeError(w, http.StatusInternalServerError, "failed to check idempotency key")
+			return
+		}
+	}
+
 	now := time.Now().UTC()
 	n := &model.Notification{
 		ID:                uuid.NewString(),
@@ -107,6 +147,7 @@ func (h *Handler) CreateNotify(w http.ResponseWriter, r *http.Request) {
 		To:                req.To,
 		Message:           req.Message,
 		Mode:              mode,
+		IdempotencyKey:    idemKey,
 		RequestedChannels: channels,
 		Channels:          map[string]model.ChannelResult{},
 		CreatedAt:         now,
@@ -145,7 +186,6 @@ func (h *Handler) GetNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enrich in_retry_queue from live Redis when flagged, so GET stays accurate.
 	for ch, cr := range n.Channels {
 		if cr.InRetryQueue && h.retries != nil {
 			ok, err := h.retries.ContainsNotification(r.Context(), id, ch)
@@ -169,16 +209,13 @@ func (h *Handler) GetNotify(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) ListBreakers(w http.ResponseWriter, r *http.Request) {
-	snaps := h.breakers.Snapshots()
-	// Ensure known vendors appear even before first call.
 	for _, ch := range h.registry.SupportedChannels() {
 		vs, _ := h.registry.VendorsFor(ch)
 		for _, v := range vs {
 			_ = h.breakers.Get(v.Name())
 		}
 	}
-	snaps = h.breakers.Snapshots()
-	writeJSON(w, http.StatusOK, map[string]any{"breakers": snaps})
+	writeJSON(w, http.StatusOK, map[string]any{"breakers": h.breakers.Snapshots()})
 }
 
 func (h *Handler) ListDLQ(w http.ResponseWriter, r *http.Request) {

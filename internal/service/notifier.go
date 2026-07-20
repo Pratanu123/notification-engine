@@ -5,22 +5,36 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/Pratanu123/notification-engine/internal/dispatch"
 	"github.com/Pratanu123/notification-engine/internal/model"
+	"github.com/Pratanu123/notification-engine/internal/notify"
 	"github.com/Pratanu123/notification-engine/internal/queue"
-	"github.com/Pratanu123/notification-engine/internal/store"
 )
+
+// ResultStore persists channel outcomes and DLQ rows.
+type ResultStore interface {
+	SaveResults(ctx context.Context, id, overall string, channels map[string]model.ChannelResult) error
+	SaveChannelResult(ctx context.Context, id, channel string, result model.ChannelResult) error
+	InsertDLQ(ctx context.Context, entry *model.DLQEntry) error
+	GetDLQ(ctx context.Context, id string) (*model.DLQEntry, error)
+	MarkDLQReplayed(ctx context.Context, id string) error
+}
+
+// Dispatcher runs channel delivery.
+type Dispatcher interface {
+	Dispatch(ctx context.Context, channels []string, mode, to, message string) (map[string]model.ChannelResult, string)
+	DispatchChannel(ctx context.Context, channel, mode, to, message string) model.ChannelResult
+}
 
 // Notifier coordinates initial dispatch, retries, and DLQ.
 type Notifier struct {
-	store      *store.Store
-	engine     *dispatch.Engine
-	retries    *queue.RetryQueue
+	store      ResultStore
+	engine     Dispatcher
+	retries    queue.Queuer
 	maxRetries int
 	logger     *slog.Logger
 }
 
-func NewNotifier(st *store.Store, engine *dispatch.Engine, retries *queue.RetryQueue, maxRetries int, logger *slog.Logger) *Notifier {
+func NewNotifier(st ResultStore, engine Dispatcher, retries queue.Queuer, maxRetries int, logger *slog.Logger) *Notifier {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -38,7 +52,6 @@ func (n *Notifier) RunInitialDispatch(ctx context.Context, id string, channels [
 		if result.Status == model.StatusDelivered {
 			continue
 		}
-		// Immediate vendor attempts exhausted — schedule async retry.
 		result.Status = model.StatusRetrying
 		result.InRetryQueue = true
 		result.InDLQ = false
@@ -61,7 +74,7 @@ func (n *Notifier) RunInitialDispatch(ctx context.Context, id string, channels [
 		}
 	}
 
-	overall := dispatch.AggregateStatus(results)
+	overall := notify.AggregateStatus(results)
 	if err := n.store.SaveResults(ctx, id, overall, results); err != nil {
 		n.logger.Error("save results", "id", id, "err", err)
 	}
@@ -71,7 +84,6 @@ func (n *Notifier) RunInitialDispatch(ctx context.Context, id string, channels [
 func (n *Notifier) HandleRetry(ctx context.Context, item queue.Item) error {
 	result := n.engine.DispatchChannel(ctx, item.Channel, item.Mode, item.To, item.Message)
 
-	// Preserve history across retries.
 	merged := append(append([]model.Attempt{}, item.Attempts...), result.Attempts...)
 	result.Attempts = merged
 	result.RetryCount = item.Attempt
@@ -82,11 +94,10 @@ func (n *Notifier) HandleRetry(ctx context.Context, item queue.Item) error {
 		return n.store.SaveChannelResult(ctx, item.NotificationID, item.Channel, result)
 	}
 
-	if item.Attempt >= n.maxRetries {
+	if queue.ExceedsMaxRetries(item.Attempt, n.maxRetries) {
 		return n.moveToDLQ(ctx, item, result, fmt.Sprintf("exhausted %d retries", n.maxRetries))
 	}
 
-	// Schedule next retry.
 	next := item
 	next.Attempt = item.Attempt + 1
 	next.Attempts = merged

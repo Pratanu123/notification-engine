@@ -14,8 +14,8 @@ import (
 	"github.com/Pratanu123/notification-engine/internal/api"
 	"github.com/Pratanu123/notification-engine/internal/breaker"
 	"github.com/Pratanu123/notification-engine/internal/config"
-	"github.com/Pratanu123/notification-engine/internal/dispatch"
 	"github.com/Pratanu123/notification-engine/internal/metrics"
+	"github.com/Pratanu123/notification-engine/internal/notify"
 	"github.com/Pratanu123/notification-engine/internal/queue"
 	"github.com/Pratanu123/notification-engine/internal/service"
 	"github.com/Pratanu123/notification-engine/internal/store"
@@ -50,7 +50,6 @@ func main() {
 	})
 
 	reg := registry.New(cfg)
-	// Warm breakers for known vendors so /internal/breakers and metrics are populated.
 	for _, ch := range reg.SupportedChannels() {
 		vs, _ := reg.VendorsFor(ch)
 		for _, v := range vs {
@@ -59,7 +58,7 @@ func main() {
 		}
 	}
 
-	engine := dispatch.NewEngine(reg, breakers)
+	engine := notify.NewEngine(reg, breakers)
 
 	retryQueue, err := queue.NewRetryQueue(queue.Config{
 		RedisAddr:    cfg.RedisAddr,

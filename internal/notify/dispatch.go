@@ -1,4 +1,4 @@
-package dispatch
+package notify
 
 import (
 	"context"
@@ -10,19 +10,34 @@ import (
 	"github.com/Pratanu123/notification-engine/internal/metrics"
 	"github.com/Pratanu123/notification-engine/internal/model"
 	"github.com/Pratanu123/notification-engine/internal/vendors"
-	"github.com/Pratanu123/notification-engine/internal/vendors/registry"
 )
+
+// VendorLookup resolves vendors for a channel (registry or test map).
+type VendorLookup interface {
+	VendorsFor(channel string) ([]vendors.Vendor, error)
+}
+
+// MapLookup is a simple VendorLookup for tests.
+type MapLookup map[string][]vendors.Vendor
+
+func (m MapLookup) VendorsFor(channel string) ([]vendors.Vendor, error) {
+	vs, ok := m[channel]
+	if !ok || len(vs) == 0 {
+		return nil, fmt.Errorf("unsupported channel %q", channel)
+	}
+	return vs, nil
+}
 
 // Engine orchestrates multi-channel delivery. Each channel runs independently
 // with its own fan-out or sequential vendor logic; channel failures do not
 // cancel or block other channels.
 type Engine struct {
-	reg      *registry.Registry
+	lookup   VendorLookup
 	breakers *breaker.Registry
 }
 
-func NewEngine(reg *registry.Registry, breakers *breaker.Registry) *Engine {
-	return &Engine{reg: reg, breakers: breakers}
+func NewEngine(lookup VendorLookup, breakers *breaker.Registry) *Engine {
+	return &Engine{lookup: lookup, breakers: breakers}
 }
 
 // Dispatch runs all requested channels concurrently and returns per-channel
@@ -50,7 +65,7 @@ func (e *Engine) Dispatch(ctx context.Context, channels []string, mode, to, mess
 
 // DispatchChannel runs vendor logic for a single channel (used by retries).
 func (e *Engine) DispatchChannel(ctx context.Context, channel, mode, to, message string) model.ChannelResult {
-	channelVendors, err := e.reg.VendorsFor(channel)
+	channelVendors, err := e.lookup.VendorsFor(channel)
 	if err != nil {
 		return model.ChannelResult{
 			Status: model.StatusFailed,

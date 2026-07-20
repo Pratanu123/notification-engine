@@ -73,7 +73,36 @@ curl -s http://localhost:8080/dlq | jq .
 curl -s -X POST http://localhost:8080/dlq/<dlq-id>/replay | jq .
 ```
 
-## Layout
+## Tests
+
+Unit tests use in-memory fakes (no Redis/Postgres required):
+
+```bash
+go test ./... -race -cover
+# or
+make test-race
+```
+
+Coverage report:
+
+```bash
+make cover
+```
+
+Optional integration dependencies:
+
+```bash
+make integration-deps   # docker compose up -d (Postgres + Redis)
+```
+
+Test layout:
+
+```
+internal/breaker/breaker_test.go   # injectable clock, Open skip, Half-Open, -race
+internal/queue/retry_test.go       # backoff/jitter, DLQ routing, graceful shutdown
+internal/notify/dispatch_test.go   # fan-out cancel, sequential, multi-channel isolation, idempotency
+internal/api/handlers_test.go      # 202 immediate, GET breakdown, DLQ replay, breakers
+```
 
 ```
 cmd/server/main.go

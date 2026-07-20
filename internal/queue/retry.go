@@ -62,11 +62,23 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+// Queuer is the retry-queue backend (Redis or in-memory for tests).
+type Queuer interface {
+	Enqueue(ctx context.Context, item Item) error
+	EnqueueImmediate(ctx context.Context, item Item) error
+	ClaimDue(ctx context.Context) (*Item, error)
+	ContainsNotification(ctx context.Context, notificationID, channel string) (bool, error)
+	Depth(ctx context.Context) (int64, error)
+	Config() Config
+}
+
 // RetryQueue stores pending retries in a Redis sorted set scored by next-run unix millis.
 type RetryQueue struct {
 	rdb    *redis.Client
 	cfg    Config
 	logger *slog.Logger
+	now    func() time.Time
+	rand   *rand.Rand
 }
 
 func NewRetryQueue(cfg Config, logger *slog.Logger) (*RetryQueue, error) {
@@ -80,7 +92,13 @@ func NewRetryQueue(cfg Config, logger *slog.Logger) (*RetryQueue, error) {
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		return nil, fmt.Errorf("redis ping: %w", err)
 	}
-	return &RetryQueue{rdb: rdb, cfg: cfg, logger: logger}, nil
+	return &RetryQueue{
+		rdb:    rdb,
+		cfg:    cfg,
+		logger: logger,
+		now:    time.Now,
+		rand:   rand.New(rand.NewSource(time.Now().UnixNano())),
+	}, nil
 }
 
 func (q *RetryQueue) Close() error {
@@ -95,10 +113,10 @@ func (q *RetryQueue) Enqueue(ctx context.Context, item Item) error {
 		item.Attempt = 1
 	}
 	if item.EnqueuedAt.IsZero() {
-		item.EnqueuedAt = time.Now().UTC()
+		item.EnqueuedAt = q.now().UTC()
 	}
-	delay := backoff(q.cfg.BaseDelay, q.cfg.MaxDelay, item.Attempt)
-	score := float64(time.Now().Add(delay).UnixMilli())
+	delay := Backoff(q.cfg.BaseDelay, q.cfg.MaxDelay, item.Attempt, q.rand)
+	score := float64(q.now().Add(delay).UnixMilli())
 	payload, err := json.Marshal(item)
 	if err != nil {
 		return err
@@ -115,8 +133,8 @@ func (q *RetryQueue) EnqueueImmediate(ctx context.Context, item Item) error {
 	if item.Attempt <= 0 {
 		item.Attempt = 1
 	}
-	item.EnqueuedAt = time.Now().UTC()
-	score := float64(time.Now().UnixMilli())
+	item.EnqueuedAt = q.now().UTC()
+	score := float64(q.now().UnixMilli())
 	payload, err := json.Marshal(item)
 	if err != nil {
 		return err
@@ -139,7 +157,10 @@ return items[1]
 
 // ClaimDue pops one due item (score <= now). Returns nil,nil when empty.
 func (q *RetryQueue) ClaimDue(ctx context.Context) (*Item, error) {
-	now := fmt.Sprintf("%d", time.Now().UnixMilli())
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := fmt.Sprintf("%d", q.now().UnixMilli())
 	res, err := claimScript.Run(ctx, q.rdb, []string{retryKey}, now).Result()
 	if err == redis.Nil {
 		return nil, nil
@@ -191,16 +212,20 @@ func (q *RetryQueue) ContainsNotification(ctx context.Context, notificationID, c
 	return false, nil
 }
 
-func backoff(base, max time.Duration, attempt int) time.Duration {
+// Backoff returns exponential delay with jitter for the given 1-based attempt.
+// delay = min(max, base*2^(attempt-1)) + random jitter in [0, base), then capped at max.
+func Backoff(base, max time.Duration, attempt int, r *rand.Rand) time.Duration {
 	if attempt < 1 {
 		attempt = 1
 	}
-	// base * 2^(attempt-1) + jitter
+	if r == nil {
+		r = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
 	exp := float64(base) * math.Pow(2, float64(attempt-1))
 	if exp > float64(max) {
 		exp = float64(max)
 	}
-	jitter := rand.Float64() * float64(base)
+	jitter := r.Float64() * float64(base)
 	total := time.Duration(exp + jitter)
 	if total > max {
 		return max
@@ -208,31 +233,36 @@ func backoff(base, max time.Duration, attempt int) time.Duration {
 	return total
 }
 
-// Handler processes a claimed retry item. Return error to indicate processing failure
-// (caller decides requeue vs DLQ).
+// ExceedsMaxRetries reports whether the attempt has reached the retry cap.
+func ExceedsMaxRetries(attempt, maxRetries int) bool {
+	return attempt >= maxRetries
+}
+
+// Handler processes a claimed retry item.
 type Handler func(ctx context.Context, item Item) error
 
 // WorkerPool polls the retry queue and processes items with graceful shutdown.
 type WorkerPool struct {
-	queue   *RetryQueue
+	queue   Queuer
 	handler Handler
 	logger  *slog.Logger
+	cfg     Config
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
-func NewWorkerPool(queue *RetryQueue, handler Handler, logger *slog.Logger) *WorkerPool {
+func NewWorkerPool(queue Queuer, handler Handler, logger *slog.Logger) *WorkerPool {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &WorkerPool{queue: queue, handler: handler, logger: logger}
+	return &WorkerPool{queue: queue, handler: handler, logger: logger, cfg: queue.Config()}
 }
 
 func (p *WorkerPool) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
-	n := p.queue.cfg.Workers
+	n := p.cfg.Workers
 	for i := 0; i < n; i++ {
 		p.wg.Add(1)
 		go p.loop(ctx, i)
@@ -251,7 +281,7 @@ func (p *WorkerPool) Stop() {
 
 func (p *WorkerPool) loop(ctx context.Context, id int) {
 	defer p.wg.Done()
-	ticker := time.NewTicker(p.queue.cfg.PollInterval)
+	ticker := time.NewTicker(p.cfg.PollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -259,6 +289,9 @@ func (p *WorkerPool) loop(ctx context.Context, id int) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			item, err := p.queue.ClaimDue(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -271,8 +304,7 @@ func (p *WorkerPool) loop(ctx context.Context, id int) {
 				continue
 			}
 			metrics.RetryAttempts.Inc()
-			// Process with a detached context so shutdown waits for in-flight work
-			// without cancelling the handler mid-flight.
+			// Detached context: shutdown waits for in-flight work without cancelling it.
 			workCtx, workCancel := context.WithTimeout(context.Background(), 60*time.Second)
 			err = p.handler(workCtx, *item)
 			workCancel()
