@@ -1,4 +1,4 @@
-# notify-engine
+# Notification Engine
 
 A resilient multi-vendor, multi-channel notification delivery system in Go, with circuit breakers, retry queues, and live observability, running entirely locally.
 
